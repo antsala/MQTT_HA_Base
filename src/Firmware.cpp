@@ -1,9 +1,4 @@
-// Identificación del dispositivo. Para que sea único, pongo en el nombre la fecha de fabricación.
-#define DEVICE_ID "NODEMCU-20251229"
-#define DEVICE_SSID "TOTEESPCFG20251229" // El SSID debe ser único, pongo la fecha de fabricación (29/12/2025) como GUID.
-
-// Si se habilita el LEVEL_2, habilitar también en LEVEL_1
-
+// Si se habilita el LEVEL_2, habilitar también en LEVEL_1.
 #define _TOTE_DEBUG_LEVEL_1_ON_ // Descomentar para mostrar info de debug de primer nivel por serial
 // #define _TOTE_DEBUG_LEVEL_2_ON_   // Descomentar para mostrar info de debug de segundo nivel por serial
 
@@ -54,12 +49,16 @@
 #define _TOTE_DEBUG_LEVEL_2_VALUE_(type, text, value) void();
 #endif
 
+// Incluyo el archivo de configuración
+#include "Configuration.h"
+
 // PINOUT de la placa ESP32-WROOM-32: https://www.luisllamas.es/esp32-detalles-hardware-pinout/
 // Pines seguros: https://www.luisllamas.es/que-pines-puedo-usar-esp32/
 
 // Configuración de los pines de ESP32
-#define AP_CONF_PIN 4  // Para entrar en modo de selección del AP.
-#define LED_WIFI_PIN 2 // Pin para el led que indica conexión con el AP (Builtin LED).
+#define AP_CONF_PIN 4	  // Para entrar en modo de selección del AP.
+#define LED_WIFI_PIN 2	  // Pin para el led que indica conexión con el AP (Builtin LED).
+#define LED_SWITCH_PIN 18 // Pin para el led que se encenderá o apagará desde Home Assistant.
 
 /*
 	La conexión con el servidor MQTT pasa por una serie de estados: CHECK_LEDS,	WAIT_FOR_CONFIG,
@@ -85,7 +84,63 @@
 	Comentar que cuando el dispositivo pierde la conexión con el AP, por ejemplo, debido a que éste se ha caido
 	o un corte eléctrico, el código a través de 'myWiFiReconnectTimer' reintenta la reconexión. El estado se
 	establece a CONNECT_SSID para que loop compruebe que puede reconectar con el AP.
- */
+
+	Interacción con Home Assistant.
+
+	Esta app de demostración envia un mensaje MQTT al servicio MQTT de Home Assistant cada vez que se pulsa el
+	botón conectado a AP_CONF_PIN. El topic es: casa/DEVICE_SSID_CONF/contador. Como payload se envía un el valor
+	de la varible 'contador' que se incrementa en cada pulsación del botón.
+
+	Para que Home Assistant pueda recibir este mensaje, es necesario crear un sensor MQTT en el fichero
+	de configuración '/config/mqtt.yaml' con el siguiente contenido:
+
+	sensor:
+	  - name: "Contador TOTEESP32"
+		unique_id: contador_toteesp32
+		state_topic: "casa/TOTEESPCFG20251229/contador"
+		value_template: "{{ value | int }}"
+		unit_of_measurement: "pulsaciones"
+		state_class: total_increasing
+
+	Una vez creado el sensor, es posible incluirlo en un dashboard de Home Assistant para visualizar el número
+	de pulsaciones del botón. Para ello agregamos una tarjeta de tipo 'Entitiy' y seleccionamos el sensor creado.
+
+	Para el camino de vuelta, vamos a suscribirnos a topics enviados desde Home Assistant al ESP32. En este caso
+	incluiremos en el dashboard un switch que encenderá o apagará un led conectado al ESP32. El topic que enviaremos
+	desde Home Assistant será: casa/DEVICE_SSID_CONF/masterSwitch. El payload será 'ON' o 'OFF' según se encienda
+	o apague el switch en el dashboard.
+
+	Para que Home Assistant no "asuma" que el comando llegó, sino que espere a que la placa le conteste,
+	debes asegurar que en tu mqtt.yaml el parámetro 'optimistic' sea false (es el valor por defecto, pero es bueno
+	saber cómo funciona).
+
+	Si la placa no envía el mensaje de vuelta al 'state_topic', el botón en la interfaz de HA se moverá a "ON" y
+	a los dos segundos volverá a "OFF" por sí solo (porque no recibió el acuse).
+
+	Configuración en Home Assistant (mqtt.yaml)
+	-------------------------------------------
+
+	Dado que quieres un switch con acuse de recibo, lo ideal es usar el topic que mencionas para el comando y
+	añadir un sub-topic (por ejemplo /state) para que la placa confirme.
+
+	Modifica tu mqtt.yaml así:
+
+	switch:
+	  - name: "Master Switch ESP32"
+		unique_id: master_switch_esp32
+		state_topic: "casa/DEVICE_SSID_CONF/masterSwitch/state" # La placa escribe aquí
+		command_topic: "casa/DEVICE_SSID_CONF/masterSwitch"     # HA escribe aquí
+		payload_on: "ON"
+		payload_off: "OFF"
+		state_on: "ON"
+		state_off: "OFF"
+		qos: 1
+		optimistic: false
+
+	Nota: A veces puede desincronizarse el estado del switch en HA con el estado real del led en la placa.
+	Por ejemplo, si la placa se reinicia o pierde la conexión con el broker MQTT. Para evitar esto, enviamos
+	de forma periódica el estado a traves de la función 'sendStatusSyncCallback'
+*/
 
 // Damos un margen de 2 segundos para que los leds parpadeen.
 #define CHECKLED_WINDOW 2000UL
@@ -127,7 +182,7 @@ void sendTimerState(boolean theState);
 void sendPowerOnStatusCallback(void);
 void sendTestResponse(void);
 void wifiCheckSignalStrengthCallback(void);
-void refheshNoderedDashboardsCallback(void);
+void sendStatusSyncCallback(void);
 
 /********************************
  * OBJETOS Y VARIABLES GLOBALES *
@@ -137,20 +192,27 @@ unsigned int initialMillis; // Almacena los milis desde el inicio del programa.
 long wifiSignal = 0;		// Almacena la intensidad de la señal Wifi recibida (RSSI) en dBm (Actualizada en loop)
 
 // Credenciales de acceso al AP de configuración.
-const char *SSID = DEVICE_SSID;
-const char *PASS = "DarthVader*1";
+const char *SSID = DEVICE_SSID_CONF;
+const char *PASS = DEVICE_PASS_CONF;
 
 #define WIFI_CHECK_RECONNECTION_INTERVAL 5000UL // Intervalo para reintentar conexión WiFi si se pierde.
 
+#define STATUS_SYNC_INTERVAL 60000UL // Intervalo para enviar refresco de estado de dispositivos conectados al servidor MQTT.
+
 // Muy importante. https://pubsubclient.knolleary.net/api.html#configoptions
+// Opciones de configuración en PubSubClient.h para ajustar tamaño de paquetes, keepalive, versión MQTT,
+// tamaño de transferencia y timeouts de red. Valores por defecto: paquete máx. 128 bytes, keepalive 15 s,
+// MQTT 3.1.1, tamaño de transferencia sin límite definido, timeout de socket 15 s.
 #define MAX_MQTT_CHARS 100 // longitud de los arrays para procesar mensajes MQTT.
 
 char mqttLastStateOpTxt[MAX_MQTT_CHARS]; // Almacena mensaje sobre la última operación con el servidor MQTT.
 
-const char *MQTT_SERVER = "192.168.1.200";			  // IP del servidor MQTT
+const char *MQTT_SERVER = MQTT_SERVER_IP_CONF;		  // IP del servidor MQTT
+const char *MQTT_USER = MQTT_USERNAME_CONF;			  // Usuario para conexión al servidor MQTT
+const char *MQTT_PASSWORD = MQTT_PASSWORD_CONF;		  // Password para conexión al servidor MQTT
 #define MQTT_CHECK_CONNECTION_STATUS_INTERVAL 10000UL // Si se pierde la conexión con el servidor MQTT se reintentará pasado este tiempo.
 
-const char *mqttClientID = DEVICE_ID; // El id debe ser único, pongo la fecha de fabricación como GUID.
+const char *mqttClientID = DEVICE_ID_CONF; // El id debe ser único, pongo la fecha de fabricación como GUID.
 
 // Instancio objeto WiFiManager que permitirá mostrar el portal de configuración de acceso al AP.
 WiFiManager myWiFiManager;
@@ -182,21 +244,17 @@ ToteBlinkOutputLed myWiFiLed(100UL, LED_WIFI_PIN, ToteBlinkOutputLed::FINITE_BLI
 // Temporizador de indicará cuando hay que testear la conexión con el servidor MQTT.
 ToteAsyncDelay myMQTTCheckConnectionStatusTimer(MQTT_CHECK_CONNECTION_STATUS_INTERVAL, mqttCheckConnectionStatusCallback);
 
-// Temporizador que indicará cuando hay que reintentar reconexión WiFi cuando está se ha caído.
+// Temporizador que indicará cuando hay que reintentar reconexión WiFi cuando esta se ha caído.
 ToteAsyncDelay myWiFiReconnectTimer(WIFI_CHECK_RECONNECTION_INTERVAL, NULL); // Sin callback.
 
-// Indica si se ha recibido hora desde el topic de NodeRed.
-bool isValidTime = false;
-time_t theTime;
-
-#define DASHBOARD_REFRESH_INTERVAL 2500UL // Tiempo (en ms) para refrescar el Dashboard de Node-Red.
-#define WIFI_CHECK_SIGNAL_STRENGTH 5000UL // Tiempo (en ms) para medir la señal de la Wifi.
+// Tiempo (en ms) para medir la señal de la Wifi.
+#define WIFI_CHECK_SIGNAL_STRENGTH 5000UL
 
 // Este temporizador mide la intensidad de la señal WiFi.
 ToteAsyncDelay myWiFiCheckSignalStrength(WIFI_CHECK_SIGNAL_STRENGTH, wifiCheckSignalStrengthCallback);
 
-// Temporizador para actualizar los objetos de los Dashboards.
-ToteAsyncDelay myNodeRedDashboardRefreshTimer(DASHBOARD_REFRESH_INTERVAL, refheshNoderedDashboardsCallback);
+// Temporizador para enviar el estado de los dispositivos conectados al servidor MQTT.
+ToteAsyncDelay myStatusSyncTimer(STATUS_SYNC_INTERVAL, sendStatusSyncCallback);
 
 /*********************************************************
  * FIN DE LA DECLARACIÓN DE OBJETOS Y VARIABLES GLOBALES *
@@ -218,6 +276,9 @@ void setup()
 	myMqttClient.setServer(MQTT_SERVER, 1883);
 	myMqttClient.setCallback(mqttCallback);
 
+	// Inicializamos el pin del led que se controlará desde Home Assistant.
+	pinMode(LED_SWITCH_PIN, OUTPUT);
+
 	// Inicializamos el objeto que gestiona el LED WiFi.
 	myWiFiLed.init();
 
@@ -229,7 +290,7 @@ void setup()
 	_TOTE_DEBUG_LEVEL_1_("setup()", "              INICIANDO LA EJECUCION DEL CODIGO");
 	_TOTE_DEBUG_LEVEL_1_("setup()", "--------------------------------------------------------------------------");
 
-	// Activo el parpadeo de los led, para comprobar que no están fundidos.
+	// Activo el parpadeo de los leds, para comprobar que no están fundidos.
 	myWiFiLed.setBlinkType(ToteBlinkOutputLed::INFINITE_BLINK);
 	myWiFiLed.ledON();
 
@@ -265,6 +326,7 @@ void loop()
 
 	// Actualizo objetos que lo necesitan en cada iteración del loop().
 	myWiFiLed.check();
+	myStatusSyncTimer.check();
 
 	// Compruebo si se ha pulsado el botón. Como este es un código de ejemplo, cada vez que se pulsa el botón
 	// se envía un comando o mensaje por MQTT.
@@ -273,6 +335,7 @@ void loop()
 		_TOTE_DEBUG_LEVEL_1_("doWaitForConfig", "Se ha pulsado el boton de comando.");
 
 		// TODO: Aquí podría enviar comando mqtt para notificar la pulsación del botón.
+		sendTestResponse();
 	}
 }
 
@@ -286,7 +349,7 @@ void checkLeds(void)
 	// Apago los leds.
 	myWiFiLed.ledOFF();
 
-	_TOTE_DEBUG_LEVEL_1_("checkLeds", "Comprobacion finalizada. Entrando en ventana de configuracion de AP.");
+	_TOTE_DEBUG_LEVEL_1_("checkLeds", "Comprobacion de leds finalizada.");
 
 	// Iniciamos el temporizador para el siguiente estado.
 	initialMillis = millis();
@@ -302,13 +365,14 @@ void checkLeds(void)
 void doWaitForConfig(void)
 {
 	// Ventana de lanzamiento del portal de configuración.
+	_TOTE_DEBUG_LEVEL_1_("doWaitForConfig", "Ventana de configuracion de AP.");
+
 	// Compruebo si se ha pulsado el botón o si la WiFi está desconectada.
 	if (myAPConfigSwitchBtn.check())
 	{
 		_TOTE_DEBUG_LEVEL_1_("doWaitForConfig", "Se ha pulsado el boton para lanzar el portal de configuracion.");
 
-		// Se ha pulsado. Invocamos al portal de configuración
-		// Creamos el AP con la siguiente configuración.
+		// Invocamos al portal de configuración. Creamos el AP con la siguiente configuración.
 		myWiFiManager.startConfigPortal(SSID, PASS);
 
 		// Mientras el ESP está en modo AP, nos conectamos a él con un navegador en la IP 192.168.4.1,
@@ -354,8 +418,8 @@ void doConnectSSID(void)
 
 void doNormalRun(void)
 {
-	// Esta función contiene los procedimientos que deben llamarse en cada iteración del loop() cuando la Wifi funciona y está conectada.
-	// El el resto del loop() pongo las acciones que debe ejecutarse siempre.
+	// Esta función contiene los procedimientos que deben llamarse en cada iteración del loop() cuando la Wifi
+	// funciona y está conectada. En el resto del loop() pongo las acciones que debe ejecutarse siempre.
 
 	// Comprobación de que el AP esté OK.
 	if (checkWiFi())
@@ -371,9 +435,6 @@ void doNormalRun(void)
 
 		// Compruebo si se ha cumplido el intervalo para medir la intensidad de la señal WiFi.
 		myWiFiCheckSignalStrength.check();
-
-		// Compruebo si es el momento de refrescar el Dashboard de Node-Red.
-		myNodeRedDashboardRefreshTimer.check();
 	}
 }
 
@@ -420,20 +481,13 @@ void mqttReconnect()
 {
 	_TOTE_DEBUG_LEVEL_1_("mqttReconnect", "Intentando reconectar con servidor MQTT...");
 
-	// Intento la conexión.		// Attempt to connect
-	if (myMqttClient.connect(mqttClientID))
+	// Intento la conexión.
+	if (myMqttClient.connect(mqttClientID, MQTT_USER, MQTT_PASSWORD))
 	{
 		_TOTE_DEBUG_LEVEL_1_("mqttReconnect", "Conectado al servidor MQTT!!!");
 
-		// Una vez conectado nos volvemos a subscribir a los topics de interés.
-		myMqttClient.subscribe("casa/time_source");
-
-		// TODO: subscribirse a algún topic enviado desde HA.
-		// myMqttClient.subscribe("casa/" DEVICE_ID "/timer_enabled");
-		// myMqttClient.subscribe("casa/" DEVICE_ID "/timer_initial_hours");
-		// myMqttClient.subscribe("casa/" DEVICE_ID "/timer_initial_minutes");
-		// myMqttClient.subscribe("casa/" DEVICE_ID "/timer_duration");
-		// myMqttClient.subscribe("casa/" DEVICE_ID "/masterSwitch");
+		// Una vez conectado nos volvemos a subscribir a los topics de interés enviados desde Home Assistant.
+		myMqttClient.subscribe("casa/" DEVICE_ID_CONF "/masterSwitch");
 	}
 	else
 	{
@@ -462,35 +516,33 @@ void mqttCallback(char *topic, byte *payload, unsigned int length)
 	 *  PROCESADO DE LOS MENSAJES MQTT *
 	 ***********************************/
 
-	// casa/time_source
-	if (strcmp(topic, "casa/time_source") == 0)
-	{
-		_TOTE_DEBUG_LEVEL_1_("mqttCallback", "Detectado topic casa/time_source");
-
-		// Convierto topic a UnixEpoch
-		theTime = atol(mqttPayload);
-
-		_TOTE_DEBUG_LEVEL_2_VALUE_("mqttCallback", "theTime: ", theTime);
-
-		_TOTE_DEBUG_LEVEL_2_VALUE_("mqttCallback", "day: ", day(theTime));
-		_TOTE_DEBUG_LEVEL_2_VALUE_("mqttCallback", "month: ", month(theTime));
-		_TOTE_DEBUG_LEVEL_2_VALUE_("mqttCallback", "year: ", year(theTime));
-		_TOTE_DEBUG_LEVEL_2_VALUE_("mqttCallback", "hour: ", hour(theTime));
-		_TOTE_DEBUG_LEVEL_2_VALUE_("mqttCallback", "minute: ", minute(theTime));
-		_TOTE_DEBUG_LEVEL_2_VALUE_("mqttCallback", "Second: ", second(theTime));
-
-		// Indico que la hora ya es válida.
-		isValidTime = true;
-
-		// Salimos.
-		return;
-	}
-
-	// casa/DEVICE_ID/timer_enabled
-	if (strcmp(topic, "casa/" DEVICE_ID "/timer_enabled") == 0)
+	// casa/DEVICE_SSID_CONF/masterSwitch (topic enviado desde HA para encender el led)
+	if (strcmp(topic, "casa/" DEVICE_ID_CONF "/masterSwitch") == 0)
 	{
 		// TODO: Poner aquí procesamiento para el tópico enviado desde HA.
-		_TOTE_DEBUG_LEVEL_1_("mqttCallback", "Detectado topic casa/" DEVICE_ID "/timer_enabled");
+		_TOTE_DEBUG_LEVEL_1_("mqttCallback", "Detectado topic casa/" DEVICE_ID_CONF "/masterSwitch");
+
+		// Leo el payload para encender o apagar el led.
+		if (strcmp(mqttPayload, "ON") == 0)
+		{
+			_TOTE_DEBUG_LEVEL_1_("mqttCallback", "Comando para encender el led recibido.");
+
+			// Enciendo el led.
+			digitalWrite(LED_SWITCH_PIN, HIGH);
+
+			// Envío acuse de recibo a HA.
+			myMqttClient.publish("casa/" DEVICE_ID_CONF "/masterSwitch/state", "ON", true);
+		}
+		else if (strcmp(mqttPayload, "OFF") == 0)
+		{
+			_TOTE_DEBUG_LEVEL_1_("mqttCallback", "Comando para apagar el led recibido.");
+
+			// Apago el led.
+			digitalWrite(LED_SWITCH_PIN, LOW);
+
+			// Envío acuse de recibo a HA.
+			myMqttClient.publish("casa/" DEVICE_ID_CONF "/masterSwitch/state", "OFF", true);
+		}
 
 		// Salimos.
 		return;
@@ -574,21 +626,18 @@ void sendTestResponse(void)
 	// Array para construir el mensaje a enviar.
 	static char mqttMsg[MAX_MQTT_CHARS];
 
-	_TOTE_DEBUG_LEVEL_1_("sendTestResponse", "Entrando en funcion de testing. Envio mensaje con la hora actualizada.");
+	// Variable estática para probar el envío del tópico.
+	static int contador = 0;
 
-	if (isValidTime)
-	{
-		// Formateo la fecha.
-		sprintf(mqttMsg, "Respuesta del test: %s: La fecha es %02d/%02d/%04d  %02d:%02d:%02d", mqttClientID, day(theTime), month(theTime), year(theTime), hour(theTime), minute(theTime), second(theTime));
+	// Convierto a string el contador y lo incremento.
+	sprintf(mqttMsg, "%d", contador++);
 
-		// Envío mensaje.
-		myMqttClient.publish("casa/" DEVICE_ID "/test_refresh", mqttMsg);
-	}
-	else
-	{
-		// Envío mensaje.
-		myMqttClient.publish("casa/" DEVICE_ID "/test_refresh", "La fecha y hora aun no son correctas");
-	}
+	_TOTE_DEBUG_LEVEL_1_("sendTestResponse", "Entrando en funcion de testing");
+	_TOTE_DEBUG_LEVEL_1_VALUE_("sendTestResponse", "Topic: ", "casa/" DEVICE_ID_CONF "/contador");
+	_TOTE_DEBUG_LEVEL_1_VALUE_("sendTestResponse", "Payload: ", mqttMsg);
+
+	// Envío mensaje.
+	myMqttClient.publish("casa/" DEVICE_ID_CONF "/contador", mqttMsg);
 }
 
 void wifiCheckSignalStrengthCallback(void)
@@ -599,22 +648,19 @@ void wifiCheckSignalStrengthCallback(void)
 	_TOTE_DEBUG_LEVEL_2_VALUE_("wifiCheckSignalStrengthCallback", "La intensidad de la WiFI en dBm es: ", wifiSignal);
 }
 
-void refheshNoderedDashboardsCallback(void)
+void sendStatusSyncCallback(void)
 {
-	// Array para construir el mensaje a enviar.
-	static char mqttMsg[MAX_MQTT_CHARS];
+	// Aquí se envía el estado de los dispositivos conectados al servidor MQTT.
 
-	_TOTE_DEBUG_LEVEL_1_("refheshNoderedDashboardsCallback", "Refrescando Dashboard de Node-Red.");
+	_TOTE_DEBUG_LEVEL_1_("sendStatusSyncCallback", "Enviando refresco de estado de dispositivos al servidor MQTT.");
 
-	// Actualizo campo "mqtt ID" del Dashboard.
-	sprintf(mqttMsg, "Dispositivo: %s", mqttClientID);
-	myMqttClient.publish("casa/" DEVICE_ID "/mqtt_ID_refresh", mqttMsg);
-
-	// Actualizo campo "mqtt Last Op" del Dashboard
-	sprintf(mqttMsg, "Last MQTT op: %s", mqttLastStateOpTxt);
-	myMqttClient.publish("casa/" DEVICE_ID "/mqtt_Last_Op_refresh", mqttMsg);
-
-	// Actualizo campo "WiFi Signal" del Dashboard
-	sprintf(mqttMsg, "WiFi Signal: %ld dBm", wifiSignal);
-	myMqttClient.publish("casa/" DEVICE_ID "/wifi_signal_refresh", mqttMsg);
+	// Envío el estado del led controlado desde Home Assistant.
+	if (digitalRead(LED_SWITCH_PIN) == HIGH)
+	{
+		myMqttClient.publish("casa/" DEVICE_ID_CONF "/masterSwitch/state", "ON", true);
+	}
+	else
+	{
+		myMqttClient.publish("casa/" DEVICE_ID_CONF "/masterSwitch/state", "OFF", true);
+	}
 }
